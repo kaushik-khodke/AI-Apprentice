@@ -1,0 +1,246 @@
+import React, { useState, useEffect } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card'
+import { Button } from '@/components/ui/Button'
+import { Input } from '@/components/ui/Input'
+import { QRScanner } from '@/components/features/QRScanner'
+import { supabase, callEdgeFunction } from '@/lib/supabase'
+import { useTranslation } from 'react-i18next'
+import { motion } from 'framer-motion'
+import { QrCode, FileText, AlertCircle } from 'lucide-react'
+
+export function Scan() {
+  const { t } = useTranslation()
+  const navigate = useNavigate()
+
+  const [healthId, setHealthId] = useState('')
+  const [accessType, setAccessType] = useState<'read_only' | 'read_write'>('read_only')
+  const [reason, setReason] = useState('')
+  const [expiryHours, setExpiryHours] = useState(24)
+  const [isRequesting, setIsRequesting] = useState(false)
+  const [scanMode, setScanMode] = useState<'camera' | 'manual'>('camera')
+  const [error, setError] = useState('')
+
+  // Auth check
+  useEffect(() => {
+    const checkAuth = async () => {
+      const { data } = await supabase.auth.getSession()
+
+      console.log('🔐 Auth Status:', {
+        hasSession: !!data.session,
+        user: data.session?.user?.email,
+        userId: data.session?.user?.id
+      })
+
+      if (!data.session) {
+        setError('Not logged in. Please log in to continue.')
+      }
+    }
+
+    checkAuth()
+  }, [])
+
+  // Handle QR scan
+  const handleQRScan = (data: string) => {
+    try {
+      const parsed = JSON.parse(data)
+      const id = parsed.uhid || parsed.health_id || parsed.healthId || data
+      setHealthId(id)
+      setScanMode('manual')
+      setError('')
+      console.log('✅ QR Scanned:', id)
+    } catch {
+      setHealthId(data)
+      setScanMode('manual')
+      console.log('✅ QR Scanned (plain):', data)
+    }
+  }
+
+  // Submit request
+  const handleRequestAccess = async () => {
+    if (!healthId || !reason) {
+      setError('Please fill all required fields')
+      return
+    }
+
+    if (reason.length < 10) {
+      setError('Reason must be at least 10 characters')
+      return
+    }
+
+    setIsRequesting(true)
+    setError('')
+
+    try {
+      console.log('📤 Sending request:', {
+        uhid: healthId,
+        accessType,
+        reason,
+        expiryHours
+      })
+
+      const response = await callEdgeFunction('request_consent', {
+        uhid: healthId,
+        healthId: healthId,
+        accessType,
+        reason,
+        expiryHours
+      })
+
+      console.log('📥 Response:', response)
+
+      if (response.success) {
+        alert('✅ Access request sent successfully!\n\nPatient will receive a notification and must enter their Smart PIN to approve.')
+        navigate('/doctor/dashboard')
+      } else {
+        setError(response.error || 'Failed to send request')
+      }
+    } catch (error: any) {
+      console.error('❌ Request error:', error)
+
+      if (error.message?.includes('Not authenticated')) {
+        setError('Session expired. Please log out and log in again.')
+      } else if (error.message?.includes('Rate limit')) {
+        setError('Too many requests. Please wait a minute before trying again.')
+      } else if (error.message?.includes('Only doctors')) {
+        setError('Only registered doctors can request access.')
+      } else {
+        setError(error.message || 'Network error. Please try again.')
+      }
+    } finally {
+      setIsRequesting(false)
+    }
+  }
+
+  return (
+    <div className="min-h-screen relative overflow-hidden">
+      <div className="fixed inset-0 -z-10">
+        <div className="absolute inset-0 bg-gradient-to-br from-primary/5 via-background to-secondary/5" />
+      </div>
+
+      <div className="container mx-auto px-4 py-8">
+        <motion.div initial={{ opacity: 0, y: -20 }} animate={{ opacity: 1, y: 0 }} className="mb-8">
+          <h1 className="text-4xl font-bold mb-2">
+            {t('doctor.request_access')}
+          </h1>
+          <p className="text-muted-foreground">
+            Scan patient's Smart Health Card to request access
+          </p>
+        </motion.div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+
+          {/* LEFT */}
+          <motion.div initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.1 }}>
+            {scanMode === 'camera' ? (
+              <div className="space-y-4">
+                <QRScanner onScan={handleQRScan} onError={(err) => setError(err)} />
+
+                <Card className="glass-card">
+                  <CardContent className="p-4">
+                    <p className="text-sm text-center text-muted-foreground mb-3">
+                      Or enter Health ID manually
+                    </p>
+                    <Button onClick={() => setScanMode('manual')} variant="outline" className="w-full">
+                      <FileText className="w-4 h-4 mr-2" />
+                      Enter Manually
+                    </Button>
+                  </CardContent>
+                </Card>
+              </div>
+            ) : (
+              <Card className="glass-card">
+                <CardHeader>
+                  <CardTitle className="flex items-center justify-between">
+                    <span className="flex items-center gap-2">
+                      <FileText className="w-6 h-6" />
+                      Manual Entry
+                    </span>
+                    <Button onClick={() => setScanMode('camera')} variant="ghost" size="sm">
+                      <QrCode className="w-4 h-4 mr-2" />
+                      Scan QR
+                    </Button>
+                  </CardTitle>
+                </CardHeader>
+
+                <CardContent>
+                  <div className="space-y-4">
+                    <div>
+                      <label className="block text-sm font-medium mb-2">
+                        Patient Health ID (UHID) *
+                      </label>
+                      <Input
+                        value={healthId}
+                        onChange={(e) => setHealthId(e.target.value.toUpperCase())}
+                        placeholder="Enter 10-digit UHID"
+                        maxLength={10}
+                      />
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+          </motion.div>
+
+          {/* RIGHT */}
+          <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.2 }}>
+            <Card className="glass-card">
+              <CardHeader>
+                <CardTitle>{t('doctor.request_details')}</CardTitle>
+              </CardHeader>
+
+              <CardContent className="space-y-6">
+                {/* Expiry */}
+                <div>
+                  <label className="block text-sm font-medium mb-2">
+                    Access Duration *
+                  </label>
+                  <select
+                    value={expiryHours}
+                    onChange={(e) => setExpiryHours(Number(e.target.value))}
+                    className="w-full rounded-lg border border-input bg-background px-3 py-3"
+                  >
+                    <option value={1}>1 Hour</option>
+                    <option value={24}>24 Hours</option>
+                    <option value={168}>7 Days</option>
+                    <option value={720}>30 Days</option>
+                  </select>
+                </div>
+
+                {/* Reason */}
+                <div>
+                  <label className="block text-sm font-medium mb-2">
+                    Reason for Access *
+                  </label>
+                  <textarea
+                    value={reason}
+                    onChange={(e) => setReason(e.target.value)}
+                    placeholder="Why do you need access?"
+                    className="w-full rounded-lg border border-input bg-background px-3 py-2 min-h-[100px] resize-none"
+                    maxLength={500}
+                  />
+                </div>
+
+                {error && (
+                  <div className="p-3 bg-error/10 border border-error/30 rounded-lg flex items-start gap-2">
+                    <AlertCircle className="w-5 h-5 text-error flex-shrink-0 mt-0.5" />
+                    <p className="text-sm text-error">{error}</p>
+                  </div>
+                )}
+
+                <Button
+                  onClick={handleRequestAccess}
+                  disabled={!healthId || !reason || isRequesting}
+                  className="w-full"
+                  size="lg"
+                >
+                  {isRequesting ? 'Sending Request...' : 'Send Access Request'}
+                </Button>
+              </CardContent>
+            </Card>
+          </motion.div>
+        </div>
+      </div>
+    </div>
+  )
+}
