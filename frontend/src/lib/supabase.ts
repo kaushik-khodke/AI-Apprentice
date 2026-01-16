@@ -52,3 +52,21 @@ export async function callEdgeFunction(functionName: string, body: any) {
 
   return data
 }
+
+export async function requestConsentRPC(params: {
+  uhid: string
+accessType: string
+  reason: string
+  expiryHours: number
+}) {
+  const { data, error } = await supabase.rpc('request_patient_consent', {
+    p_patient_uhid: params.uhid,
+    p_access_type: params.accessType,
+    p_reason: params.reason,
+    p_expiry_hours: params.expiryHours,
+  })
+
+  if (error) throw new Error(error.message)
+  if (!data?.success) throw new Error(data?.error || 'Request failed')
+  return data
+}

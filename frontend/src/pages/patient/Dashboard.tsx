@@ -69,17 +69,23 @@ export default function Dashboard() {
   const fetchStats = async () => {
     try {
       // Fetch records count
-      const { count: recordsCount } = await supabase
-        .from('records')
-        .select('*', { count: 'exact', head: true })
-        .eq('patient_id', user?.id)
+      const { count: recordsCount, error: recordsErr } = await supabase
+  .from('records')
+  .select('id', { count: 'exact', head: true })
+  .eq('patient_id', user.id)
 
-      // Fetch pending consents count
-      const { count: consentsCount } = await supabase
-        .from('consent_requests')
-        .select('*', { count: 'exact', head: true })
-        .eq('patient_id', user?.id)
-        .eq('status', 'pending')
+if (recordsErr) throw recordsErr
+
+const { count, error } = await supabase
+  .from('consent_requests')
+  .select('id', { count: 'exact', head: true })
+  .eq('patient_id', user.id)
+  .eq('status', 'pending')
+
+if (error) console.error(error)
+
+
+
 
       setStats({
         records: recordsCount || 0,

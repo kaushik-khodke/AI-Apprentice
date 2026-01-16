@@ -4,7 +4,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { QRScanner } from '@/components/features/QRScanner'
-import { supabase, callEdgeFunction } from '@/lib/supabase'
+import { supabase, callEdgeFunction, requestConsentRPC } from '@/lib/supabase'
 import { useTranslation } from 'react-i18next'
 import { motion } from 'framer-motion'
 import { QrCode, FileText, AlertCircle } from 'lucide-react'
@@ -79,13 +79,17 @@ export function Scan() {
         expiryHours
       })
 
-      const response = await callEdgeFunction('request_consent', {
-        uhid: healthId,
-        healthId: healthId,
-        accessType,
-        reason,
-        expiryHours
-      })
+      // ✅ Map UI value -> DB enum value (only if your enum values are READ_ONLY / READ_WRITE)
+const enumAccessType =
+  accessType === 'read_only' ? 'read' : 'read_write'
+
+const response = await requestConsentRPC({
+  uhid: healthId,
+  accessType: enumAccessType as any, // or change the type in requestConsentRPC to string
+  reason,
+  expiryHours,
+})
+
 
       console.log('📥 Response:', response)
 

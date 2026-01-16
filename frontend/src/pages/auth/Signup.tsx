@@ -1,8 +1,9 @@
-import React, { useState } from 'react'
+import React, { useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
+
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card'
@@ -22,81 +23,174 @@ const signupSchema = z.object({
 
 type SignupFormData = z.infer<typeof signupSchema>
 
+function generateUHID() {
+  // 10-digit numeric UHID (simple demo generation)
+  const base = Math.floor(1000000000 + Math.random() * 9000000000)
+  return String(base)
+}
+
 export function Signup() {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
-  const roleParam = searchParams.get('role')
-  const [role, setRole] = useState<'patient' | 'doctor'>(
-    roleParam === 'doctor' ? 'doctor' : 'patient'
-  )
-  const [isLoading, setIsLoading] = useState(false)
 
-  const { register, handleSubmit, formState: { errors }, watch } = useForm<SignupFormData>({
+  const roleParam = searchParams.get('role')
+  const initialRole: 'patient' | 'doctor' = roleParam === 'doctor' ? 'doctor' : 'patient'
+  const [role, setRole] = useState<'patient' | 'doctor'>(initialRole)
+
+  const [isLoading, setIsLoading] = useState(false)
+  const [cooldownSeconds, setCooldownSeconds] = useState(0)
+
+  const {
+    register,
+    handleSubmit,
+    formState: { errors },
+    watch,
+  } = useForm<SignupFormData>({
     resolver: zodResolver(signupSchema),
   })
 
   const password = watch('password')
-  const getPasswordStrength = (pwd: string) => {
+
+  const passwordStrength = useMemo(() => {
+    const pwd = password || ''
     if (!pwd) return { strength: 0, label: '' }
+
     let strength = 0
     if (pwd.length >= 8) strength++
     if (/[a-z]/.test(pwd) && /[A-Z]/.test(pwd)) strength++
     if (/\d/.test(pwd)) strength++
     if (/[^a-zA-Z\d]/.test(pwd)) strength++
-    
+
     const labels = ['', t('auth.weak'), t('auth.medium'), t('auth.strong'), t('auth.strong')]
     return { strength, label: labels[strength] }
+  }, [password, t])
+
+  const startCooldown = (sec: number) => {
+    setCooldownSeconds(sec)
+    const timer = setInterval(() => {
+      setCooldownSeconds((s) => {
+        if (s <= 1) {
+          clearInterval(timer)
+          return 0
+        }
+        return s - 1
+      })
+    }, 1000)
   }
 
-  const passwordStrength = getPasswordStrength(password || '')
-
+  
   const onSubmit = async (data: SignupFormData) => {
-    setIsLoading(true)
-    try {
-      // Sign up user
+  if (isLoading || cooldownSeconds > 0) return
+
+  // ✅ throttle must be here, not at component top-level
+  const last = Number(localStorage.getItem('signup_last_ts') || '0')
+  const now = Date.now()
+  const waitMs = 12000 - (now - last)
+  if (waitMs > 0) {
+    startCooldown(Math.ceil(waitMs / 1000))
+    throw new Error(`Please wait ${Math.ceil(waitMs / 1000)} seconds and try again.`)
+  }
+  localStorage.setItem('signup_last_ts', String(now))
+
+  setIsLoading(true)
+  try {
+
+      // ---- 1) Auth signup ----
       const { data: authData, error: authError } = await supabase.auth.signUp({
         email: data.email,
         password: data.password,
-      })
-
-      if (authError) throw authError
-
-      if (authData.user) {
-        // Create profile
-        const { error: profileError } = await supabase
-          .from('profiles')
-          .insert({
-            id: authData.user.id,
+        options: {
+          data: {
             role,
             full_name: data.fullName,
             phone: data.phone,
-          })
+          },
+          emailRedirectTo: `${window.location.origin}/login`,
+        },
+      })
 
-        if (profileError) throw profileError
-
-        // Create role-specific record
-        if (role === 'patient') {
-          const { error: patientError } = await supabase
-            .from('patients')
-            .insert({
-              id: authData.user.id,
-              health_id: '', // Will be set by trigger or edge function
-            })
-          if (patientError) throw patientError
-        } else {
-          const { error: doctorError } = await supabase
-            .from('doctors')
-            .insert({
-              id: authData.user.id,
-              hospital: data.hospital,
-              license_id: data.licenseId,
-            })
-          if (doctorError) throw doctorError
+      if (authError) {
+        // 429 Too Many Requests -> cooldown
+        if ((authError as any).status === 429) {
+          startCooldown(12) // matches what you saw in browser alert [file:126]
+          throw new Error(`For security purposes, you can only request this after 12 seconds.`)
         }
-
-        navigate('/dashboard')
+        throw authError
       }
+
+      if (!authData.session) {
+  alert('Check your email to confirm your account, then login.')
+  return
+}
+
+      const user = authData.user
+      if (!user) throw new Error('Signup succeeded but no user returned.')
+
+      // ---- 2) Create profile ----
+      const { error: profileError } = await supabase
+  .from('profiles')
+  .upsert(
+    {
+      id: user.id,
+      role,
+      full_name: data.fullName,
+      phone: data.phone,
+    },
+    { onConflict: 'id' }
+  )
+
+if (profileError) throw profileError
+
+
+      // ---- 3) Create role-specific record ----
+      if (role === 'patient') {
+  const { data: existing, error: existingErr } = await supabase
+    .from('patients')
+    .select('uhid')
+    .eq('id', user.id)
+    .maybeSingle()
+
+  if (existingErr) throw existingErr
+
+  const uhid = existing?.uhid ?? generateUHID()
+
+        const { error: patientError } = await supabase
+  .from('patients')
+  .upsert(
+    {
+      id: user.id,
+      user_id: user.id,
+      // keep same uhid if you already created it earlier; otherwise generate once
+      uhid: generateUHID(),
+      full_name: data.fullName,
+      phone: data.phone,
+      profile_completed: false,
+    },
+    { onConflict: 'id' }
+  )
+
+if (patientError) throw patientError
+      } else {
+        // doctors table you used: id, hospital, license_id (keep as-is)
+        const { error: doctorError } = await supabase
+  .from('doctors')
+  .upsert(
+    {
+      id: user.id,
+      hospital: data.hospital ?? null,
+      license_id: data.licenseId ?? null,
+    },
+    { onConflict: 'id' }
+  )
+
+if (doctorError) throw doctorError
+
+      }
+
+      // If email confirmations are ON, user may need to verify email.
+      // Still redirect; your app can handle unconfirmed sessions.
+      navigate('/dashboard')
     } catch (error: any) {
       alert(error.message || 'Signup failed')
     } finally {
@@ -105,25 +199,25 @@ export function Signup() {
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center gradient-mesh p-4">
-      <motion.div
-        initial={{ opacity: 0, scale: 0.95 }}
-        animate={{ opacity: 1, scale: 1 }}
-        className="w-full max-w-md"
-      >
-        <Card>
+    <div className="min-h-screen flex items-center justify-center p-4">
+      <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="w-full max-w-md">
+        <Card className="glass-card">
           <CardHeader>
-            <CardTitle className="text-center text-2xl">
+            <CardTitle className="flex items-center gap-2">
+              <UserPlus className="w-5 h-5" />
               {t('auth.signup')}
             </CardTitle>
-            <div className="flex gap-2 mt-4">
+          </CardHeader>
+
+          <CardContent>
+            <div className="flex gap-2 mb-6">
               <Button
                 type="button"
                 variant={role === 'patient' ? 'default' : 'outline'}
                 className="flex-1"
                 onClick={() => setRole('patient')}
+                disabled={isLoading}
               >
-                <UserPlus className="w-4 h-4 mr-2" />
                 {t('auth.role_patient')}
               </Button>
               <Button
@@ -131,41 +225,36 @@ export function Signup() {
                 variant={role === 'doctor' ? 'default' : 'outline'}
                 className="flex-1"
                 onClick={() => setRole('doctor')}
+                disabled={isLoading}
               >
                 <Stethoscope className="w-4 h-4 mr-2" />
                 {t('auth.role_doctor')}
               </Button>
             </div>
-          </CardHeader>
-          <CardContent>
+
             <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
-              <Input
-                {...register('fullName')}
-                placeholder={t('auth.full_name')}
-                error={errors.fullName?.message}
-              />
-              <Input
-                {...register('email')}
-                type="email"
-                placeholder={t('auth.email')}
-                error={errors.email?.message}
-              />
-              <Input
-                {...register('phone')}
-                type="tel"
-                placeholder={t('auth.phone')}
-                error={errors.phone?.message}
-              />
               <div>
-                <Input
-                  {...register('password')}
-                  type="password"
-                  placeholder={t('auth.password')}
-                  error={errors.password?.message}
-                />
+                <Input placeholder="Full Name" {...register('fullName')} />
+                {errors.fullName && <p className="text-sm text-red-500 mt-1">{String(errors.fullName.message)}</p>}
+              </div>
+
+              <div>
+                <Input placeholder="Email" type="email" {...register('email')} />
+                {errors.email && <p className="text-sm text-red-500 mt-1">{String(errors.email.message)}</p>}
+              </div>
+
+              <div>
+                <Input placeholder="Phone (+91...)" {...register('phone')} />
+                {errors.phone && <p className="text-sm text-red-500 mt-1">{String(errors.phone.message)}</p>}
+              </div>
+
+              <div>
+                <Input placeholder="Password" type="password" {...register('password')} />
+                {errors.password && <p className="text-sm text-red-500 mt-1">{String(errors.password.message)}</p>}
+
                 {password && (
                   <div className="mt-2">
-                    <div className="flex gap-1 mb-1">
+                    <div className="flex gap-1">
                       {[1, 2, 3, 4].map((i) => (
                         <div
                           key={i}
@@ -175,7 +264,7 @@ export function Signup() {
                         />
                       ))}
                     </div>
-                    <p className="text-xs text-muted-foreground">
+                    <p className="text-xs text-muted-foreground mt-1">
                       {t('auth.password_strength')}: {passwordStrength.label}
                     </p>
                   </div>
@@ -184,26 +273,37 @@ export function Signup() {
 
               {role === 'doctor' && (
                 <>
-                  <Input
-                    {...register('hospital')}
-                    placeholder={t('auth.hospital')}
-                  />
-                  <Input
-                    {...register('licenseId')}
-                    placeholder={t('auth.license')}
-                  />
+                  <div>
+                    <Input placeholder="Hospital (optional)" {...register('hospital')} />
+                    {errors.hospital && <p className="text-sm text-red-500 mt-1">{String(errors.hospital.message)}</p>}
+                  </div>
+                  <div>
+                    <Input placeholder="License ID (optional)" {...register('licenseId')} />
+                    {errors.licenseId && (
+                      <p className="text-sm text-red-500 mt-1">{String(errors.licenseId.message)}</p>
+                    )}
+                  </div>
                 </>
               )}
 
-              <Button type="submit" className="w-full" isLoading={isLoading}>
-                {t('auth.signup')}
+              {cooldownSeconds > 0 && (
+                <p className="text-sm text-red-500">
+                  Too many requests. Please wait {cooldownSeconds}s and try again.
+                </p>
+              )}
+
+              <Button type="submit" className="w-full" disabled={isLoading || cooldownSeconds > 0}>
+                {isLoading ? 'Loading...' : t('auth.signup')}
               </Button>
 
-              <p className="text-center text-sm text-muted-foreground">
+              <p className="text-sm text-center text-muted-foreground">
                 {t('auth.have_account')}{' '}
-                <a href="/login" className="text-primary hover:underline">
+                <span
+                  className="text-primary cursor-pointer"
+                  onClick={() => !isLoading && navigate('/login')}
+                >
                   {t('auth.login')}
-                </a>
+                </span>
               </p>
             </form>
           </CardContent>
